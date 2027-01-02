@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	clabcapture "github.com/srl-labs/containerlab/capture"
@@ -1029,60 +1030,68 @@ func TestCaptureMergesNodesInTimestampOrder(t *testing.T) {
 func TestCaptureChainsSeveralNodesInOrderWithoutDuplicates(t *testing.T) {
 	t.Parallel()
 
-	r, clabwire := captureTestRuntime(t, 4*time.Millisecond)
-	r.captureSegment = 300 * time.Millisecond
-	// a window shorter than a switch: the chains' holds keep the order across the switches
-	r.captureReorderWindow = 15 * time.Millisecond
-	clabwire.stampSkew["r2"] = 5 * time.Millisecond
-	// r2 switches segments 120 ms after r1, so one chain streams live while the other holds
-	clabwire.firstStartDelay["r2"] = 120 * time.Millisecond
+	// the fake clock keeps a busy machine from delaying a packet past the short window
+	synctest.Test(t, func(t *testing.T) {
+		r, clabwire := captureTestRuntime(t, 4*time.Millisecond)
+		r.captureSegment = 300 * time.Millisecond
+		// a window shorter than a switch: the chains' holds keep the order across the switches
+		r.captureReorderWindow = 15 * time.Millisecond
+		clabwire.stampSkew["r2"] = 5 * time.Millisecond
+		// r2 switches segments 120 ms after r1, so one chain streams live while the other holds
+		clabwire.firstStartDelay["r2"] = 120 * time.Millisecond
 
-	var gaps []clablabruntime.CaptureGap
-	var out bytes.Buffer
-	err := r.Capture(context.Background(), clablabruntime.CaptureRequest{
-		Name: "lab1",
-		Targets: []clablabruntime.CaptureTarget{
-			{Node: "r1", Interface: "e1-1"},
-			{Node: "r2", Interface: "e1-1"},
-		},
-		Duration: 1300 * time.Millisecond,
-		OnGap:    func(gap clablabruntime.CaptureGap) { gaps = append(gaps, gap) },
-	}, &out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(gaps) != 0 {
-		t.Fatalf("gaps = %+v", gaps)
-	}
+		var gaps []clablabruntime.CaptureGap
+		var out bytes.Buffer
+		err := r.Capture(context.Background(), clablabruntime.CaptureRequest{
+			Name: "lab1",
+			Targets: []clablabruntime.CaptureTarget{
+				{Node: "r1", Interface: "e1-1"},
+				{Node: "r2", Interface: "e1-1"},
+			},
+			Duration: 1300 * time.Millisecond,
+			OnGap:    func(gap clablabruntime.CaptureGap) { gaps = append(gaps, gap) },
+		}, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(gaps) != 0 {
+			t.Fatalf("gaps = %+v", gaps)
+		}
 
-	parsed := parseCapture(t, out.Bytes())
-	requireTimeOrdered(t, parsed.packets)
-	for id := range uint32(2) {
-		var sequence []uint64
-		for _, packet := range parsed.packets {
-			if packet.InterfaceID == id {
-				sequence = append(sequence, packetSequence(packet))
+		parsed := parseCapture(t, out.Bytes())
+		requireTimeOrdered(t, parsed.packets)
+		for id := range uint32(2) {
+			var sequence []uint64
+			for _, packet := range parsed.packets {
+				if packet.InterfaceID == id {
+					sequence = append(sequence, packetSequence(packet))
+				}
+			}
+			slices.Sort(sequence)
+			if len(sequence) < 200 {
+				t.Fatalf("interface %d has %d packets", id, len(sequence))
+			}
+			for idx := 1; idx < len(sequence); idx++ {
+				if sequence[idx] != sequence[idx-1]+1 {
+					t.Fatalf(
+						"interface %d: tick %d followed by %d",
+						id,
+						sequence[idx-1],
+						sequence[idx],
+					)
+				}
 			}
 		}
-		slices.Sort(sequence)
-		if len(sequence) < 200 {
-			t.Fatalf("interface %d has %d packets", id, len(sequence))
-		}
-		for idx := 1; idx < len(sequence); idx++ {
-			if sequence[idx] != sequence[idx-1]+1 {
-				t.Fatalf("interface %d: tick %d followed by %d", id, sequence[idx-1], sequence[idx])
+
+		clabwire.mu.Lock()
+		defer clabwire.mu.Unlock()
+		for _, node := range []string{"r1", "r2"} {
+			if clabwire.processes[node] < 4 || clabwire.stdinClosed[node] == 0 {
+				t.Fatalf("%s: %d processes, %d stopped through stdin at a switch", node,
+					clabwire.processes[node], clabwire.stdinClosed[node])
 			}
 		}
-	}
-
-	clabwire.mu.Lock()
-	defer clabwire.mu.Unlock()
-	for _, node := range []string{"r1", "r2"} {
-		if clabwire.processes[node] < 4 || clabwire.stdinClosed[node] == 0 {
-			t.Fatalf("%s: %d processes, %d stopped through stdin at a switch", node,
-				clabwire.processes[node], clabwire.stdinClosed[node])
-		}
-	}
+	})
 }
 
 func TestCaptureReorderWindowKnob(t *testing.T) {
